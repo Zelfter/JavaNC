@@ -1,7 +1,5 @@
 package com.gofoody.chatbot;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.gofoody.model.MenuItem;
 import com.gofoody.service.Db;
 import jakarta.annotation.PostConstruct;
@@ -15,7 +13,6 @@ import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.Locale;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
