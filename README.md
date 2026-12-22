@@ -1,150 +1,218 @@
-# 🍔 Go Foody — Website đặt đồ ăn bằng Java Quarkus
+# 🍔 Go Foody v2.0 — Hệ thống đặt đồ ăn trực tuyến (Microservices + AI RAG)
 
-Bản chuyển đổi từ project Python/Flask sang **Java Quarkus**, dùng MySQL. Bao gồm
-tích hợp **AI Chatbot tư vấn món ăn bằng RAG (Retrieval-Augmented Generation)**.
-
----
-
-## ✨ Tính năng
-
-### Tính năng chính (E-commerce)
-- Đăng ký / đăng nhập theo vai trò (Admin, Manager, Customer).
-- Duyệt nhà hàng theo khu vực (TLY, KANNUR, CALICUT).
-- Xem menu, thêm vào giỏ hàng, đặt hàng, thanh toán (COD / Card / UPI).
-- Quản lý nhà hàng & menu (Manager), quản lý đơn hàng & phản hồi liên hệ (Admin).
-- Đánh giá nhà hàng, gửi liên hệ, xem thống kê doanh thu.
-- Swagger UI cho API REST tại `/swagger-ui`.
-
-### AI Chatbot RAG (tích hợp mới)
-- Widget chat pop-up nổi ở góc dưới bên phải mọi trang.
-- Tư vấn món ăn dựa trên dữ liệu thực tế trong database (tên, mô tả, giá, nhà hàng).
-- **RAG pipeline** đầy đủ: Ingestion → Embedding → Retrieval (top-K) → Prompt → LLM Generation.
-- Hoạt động ngay cả **chưa có API key** (chế độ trả lời từ context sản phẩm).
-- Tìm kiếm song ngữ Anh–Vi nhờ bảng từ đồng nghĩa (ví dụ hỏi "có món gà không" sẽ khớp "Chicken").
+Dự án **Go Foody** được xây dựng theo kiến trúc **Microservices** trên **Java 17 & Quarkus 3.15.3**, áp dụng mô hình **Database per Service (MySQL 8.0)**, **API Gateway**, **JWT (HS256)**, **PBKDF2 Password Hashing**, **Transactional Outbox**, **Idempotency**, **Timeout / Retry / Circuit Breaker**, **Prometheus + Grafana**, và **AI Chatbot tư vấn món ăn bằng RAG**.
 
 ---
 
-## 🧱 Tech Stack
+## 🏗️ Kiến trúc tổng thể
 
-| Thành phần | Công nghệ |
-|---|---|
-| Backend | Java 17, Quarkus 3.15.3, JAX-RS (`jakarta.ws.rs`), CDI |
-| Database | MySQL qua JDBC thuần (không dùng Hibernate ORM) |
-| Build | Maven |
-| Frontend | Server-side rendered HTML (Quarkus static resources) |
-| AI / RAG | In-memory Vector Store (TF-IDF + cosine similarity), LLM API OpenAI-compatible |
+```text
+                        ┌──────────────────────────────────┐
+   Browser / Client ───►│     api-gateway (port 8080)      │
+                        │  JWT · Rate Limit · Trace ID     │
+                        │  Reverse Proxy · /api/gateway/*  │
+                        └───────────────┬──────────────────┘
+          ┌─────────────┬───────────────┼───────────────┬──────────────┬────────────┐
+          ▼             ▼               ▼               ▼              ▼            ▼
+   ┌────────────┐ ┌───────────┐  ┌────────────┐  ┌───────────┐  ┌───────────┐ ┌──────────┐
+   │  web-ui    │ │ identity  │  │  catalog   │  │   order   │  │  review   │ │ chatbot  │
+   │  :8086     │ │  :8081    │  │   :8082    │  │   :8083   │  │   :8084   │ │  :8085   │
+   │ SSR + SPA  │ │ Auth/JWT  │  │ Rest/Menu  │  │ Cart/Ord  │  │ Rev/Noti  │ │ RAG/LLM  │
+   └────────────┘ └─────┬─────┘  └─────┬──────┘  └─────┬─────┘  └─────┬─────┘ └────▲─────┘
+                        │              │               │              │            │
+                   identity_db    catalog_db       order_db     engagement_db   In-memory
+                                       │               │              ▲        VectorStore
+                                       │               └──Outbox──────┘            │
+                                       └──────────────────Outbox───────────────────┘
+                                          MenuItemChanged / OrderPlaced Events
+```
+
+### Danh sách module & cổng
+
+| Module | Port | Database | Trách nhiệm chính |
+|---|---|---|---|
+| `common` | *(lib)* | — | Thư viện dùng chung: `JwtUtil` (HS256), `PasswordUtil` (PBKDF2), `ResilientHttpClient` (timeout, retry, circuit breaker), `Headers`, `Events`. |
+| `api-gateway` | `8080` | Không | Điểm vào duy nhất cho trình duyệt & API client. Định tuyến `/api/**` tới service đích, `/` & `/static/**` tới `web-ui`, xác thực JWT (Bearer / cookie), gắn `X-Correlation-Id`, rate limiting theo IP, chặn `/internal/**`, tổng hợp `/api/gateway/health`. |
+| `identity-service` | `8081` | `identity_db` | Quản lý `app_users`, băm mật khẩu PBKDF2WithHmacSHA256, đăng ký, đăng nhập, cấp phát & kiểm tra JWT. |
+| `catalog-service` | `8082` | `catalog_db` | Quản lý `restaurants`, `menu_items`, `outbox_events`. Ghi nhận sự kiện `MenuItemChanged` qua Transactional Outbox và đồng bộ sang `chatbot-service`. Lấy rating trung bình từ `review-service` (fallback về giá trị lưu sẵn). |
+| `order-service` | `8083` | `order_db` | Quản lý `cart_items`, `orders`, `order_items` (snapshot giá), `outbox_events`. Xác minh giá/tính khả dụng món ăn qua REST `catalog-service`, hỗ trợ `Idempotency-Key` chống đặt trùng, phát sự kiện `OrderPlaced` sang `review-service`. |
+| `review-service` | `8084` | `engagement_db` | Quản lý `reviews`, `messages`, `notifications`, `processed_events` (consumer idempotent cho sự kiện `OrderPlaced`). |
+| `chatbot-service` | `8085` | Không (Index in-memory) | AI Chatbot RAG: lấy menu qua REST API `catalog-service`, cập nhật khi nhận sự kiện `MenuItemChanged`, tìm kiếm TF-IDF + cosine + từ đồng nghĩa Anh–Việt + `SearchFilter` (khu vực, khoảng giá), gọi LLM OpenAI-compatible (hoặc context-only fallback). |
+| `web-ui` | `8086` | Không | Lớp giao diện SSR HTML + `ChatbotWidget` + tài nguyên tĩnh (`/static/**`). Mọi cuộc gọi dữ liệu đều đi qua `api-gateway`, lưu JWT trong cookie `HttpOnly` (`gf_token`). |
 
 ---
 
 ## 📁 Cấu trúc thư mục
 
-```
-src/main/java/com/gofoody/
-├── model/            # POJO: MenuItem, Restaurant, User, CartItem, ...
-├── resource/         # ApiResource (JSON), WebResource (HTML pages)
-├── service/          # Db.java — toàn bộ truy vấn JDBC + seed dữ liệu
-├── util/             # Html.java — layout & helper (chèn ChatbotWidget tại đây)
-└── chatbot/          # ✨ AI Chatbot RAG (thư mục mới, tách biệt)
-    ├── ChatbotConfig.java     # đọc config từ chatbot.properties / env var
-    ├── VectorStore.java        # in-memory TF-IDF + cosine + từ đồng nghĩa song ngữ
-    ├── RagService.java         # ingestion, retrieval, build prompt, gọi LLM
-    ├── ChatbotModels.java      # DTO request/response
-    ├── ChatbotResource.java    # API: POST /api/chatbot/ask (+ /refresh, /health)
-    └── ChatbotWidget.java      # HTML/CSS/JS widget pop-up
-
-src/main/resources/
-├── application.properties     # cấu hình MySQL (file gốc, KHÔNG sửa)
-├── chatbot.properties         # ✨ cấu hình LLM API key (file mới)
-└── META-INF/resources/static/ # CSS, ảnh món ăn, logo
+```text
+gofoody-quarkus-final/
+├── pom.xml                       # Parent Maven POM (multi-module)
+├── common/                       # Thư viện dùng chung (JWT, PBKDF2, HTTP Resilient, Events)
+├── api-gateway/                  # Port 8080 — API Gateway & Reverse Proxy
+├── identity-service/             # Port 8081 — Auth, User, JWT (identity_db)
+├── catalog-service/              # Port 8082 — Restaurant, Menu, Outbox (catalog_db)
+├── order-service/                # Port 8083 — Cart, Order, Snapshot, Outbox (order_db)
+├── review-service/               # Port 8084 — Review, Message, Notification (engagement_db)
+├── chatbot-service/              # Port 8085 — RAG TF-IDF + SearchFilter + LLM
+├── web-ui/                       # Port 8086 — SSR HTML, ChatbotWidget, static assets
+├── database/
+│   └── create_database.sql       # Tạo 4 database: identity_db, catalog_db, order_db, engagement_db
+├── monitoring/
+│   ├── docker-compose.yml        # Prometheus (9090) + Grafana (3000)
+│   ├── prometheus/prometheus.yml # Scrape /q/metrics của cả 7 services
+│   └── grafana/provisioning/     # Tự động khai báo datasource Prometheus
+├── scripts/
+│   ├── start-all.sh              # Build & chạy cả 7 services local
+│   └── stop-all.sh               # Dừng cả 7 services local
+├── Dockerfile                    # Build mặc định api-gateway
+├── Dockerfile.service            # Multi-stage Dockerfile dùng chung (--build-arg SERVICE=...)
+├── docker-compose.yml            # MySQL 8.0 + 7 microservices
+├── .env.example                  # Mẫu biến môi trường
+├── README.md
+└── RUN_ON_NETBEANS.md            # Hướng dẫn chạy bằng NetBeans / IDE
 ```
 
 ---
 
-## 🚀 Cách chạy
+## 🚀 Cách chạy dự án
 
 ### Yêu cầu
-- JDK 17 trở lên
-- MySQL (XAMPP/MySQL Workbench) đang chạy
-- Maven
+- **JDK 17+**
+- **Maven 3.9+** (nếu chạy local)
+- **MySQL 8.0** (hoặc **Docker + Docker Compose**)
 
-### Bước 1 — Tạo database
-Mở MySQL Workbench và chạy:
+---
 
-```sql
-CREATE DATABASE IF NOT EXISTS gofoody_quarkus
-CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-```
-
-> Ứng dụng cũng tự tạo các bảng và seed dữ liệu mẫu khi khởi động lần đầu
-> (xem `Db.java`). Không cần chạy file SQL thủ công.
-
-### Bước 2 — Cấu hình kết nối MySQL
-Sửa `src/main/resources/application.properties` nếu MySQL có mật khẩu:
-
-```properties
-quarkus.datasource.username=root
-quarkus.datasource.password=          # điền mật khẩu của bạn
-quarkus.datasource.jdbc.url=jdbc:mysql://localhost:3306/gofoody_quarkus?...
-```
-
-### Bước 3 — Chạy ứng dụng
-
-Chế độ dev (tự reload):
+### Cách 1: Chạy toàn bộ bằng Docker Compose (Khuyên dùng)
 
 ```bash
-mvn quarkus:dev
+# (Tùy chọn) Tạo file .env để cấu hình LLM API key hoặc JWT_SECRET
+cp .env.example .env
+
+# Build và khởi chạy MySQL + 7 microservices
+docker compose up -d --build
+
+# Xem trạng thái container
+docker compose ps
 ```
 
-Hoặc build rồi chạy:
+Truy cập:
+- **Website (qua API Gateway):** http://localhost:8080
+- **Kiểm tra sức khỏe toàn cụm:** http://localhost:8080/api/gateway/health
+- **Swagger UI từng service:** `http://localhost:<PORT>/swagger-ui` (8080–8086)
+- **Metrics Prometheus từng service:** `http://localhost:<PORT>/q/metrics` (8080–8086)
+
+Dừng cụm:
+```bash
+docker compose down
+```
+
+---
+
+### Cách 2: Chạy local bằng script (`start-all.sh`)
+
+Đảm bảo MySQL đang chạy tại `127.0.0.1:3307` (root / `gofoody123`) — hoặc chạy riêng MySQL bằng Docker:
 
 ```bash
-mvn package -DskipTests
-java -jar target/quarkus-app/quarkus-run.jar
+docker compose up -d mysql
 ```
 
-Mở trình duyệt: **http://localhost:8080**
+Sau đó build và khởi chạy đồng thời 7 services:
 
-### Chạy trên NetBeans
-1. File → Open Project.
-2. Chuột phải project → Run Maven → Goals... → nhập `quarkus:dev`.
+```bash
+./scripts/start-all.sh
+```
+
+Xem log từng service tại `logs/<service-name>.log`. Dừng tất cả bằng:
+
+```bash
+./scripts/stop-all.sh
+```
+
+> Mỗi service đều cấu hình `createDatabaseIfNotExist=true` nên bảng và dữ liệu mẫu sẽ tự khởi tạo ở lần chạy đầu tiên (hoặc có thể chạy trước file `database/create_database.sql`).
+
+---
+
+### Cách 3: Chạy từng service ở chế độ dev (`quarkus:dev`)
+
+Đầu tiên cài module `common` vào local Maven repo:
+```bash
+mvn -pl common install -DskipTests
+```
+
+Sau đó mở các terminal riêng (hoặc dùng NetBeans — xem [RUN_ON_NETBEANS.md](RUN_ON_NETBEANS.md)):
+```bash
+mvn -pl identity-service quarkus:dev   # :8081
+mvn -pl catalog-service quarkus:dev    # :8082
+mvn -pl review-service quarkus:dev     # :8084
+mvn -pl order-service quarkus:dev      # :8083
+mvn -pl chatbot-service quarkus:dev    # :8085
+mvn -pl web-ui quarkus:dev             # :8086
+mvn -pl api-gateway quarkus:dev        # :8080
+```
+
+Nếu MySQL của bạn dùng cổng `3306` (XAMPP/Workbench) hoặc mật khẩu khác, truyền biến môi trường trước khi chạy:
+```bash
+export DB_URL="jdbc:mysql://127.0.0.1:3306/{db_name}?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&createDatabaseIfNotExist=true"
+export DB_USERNAME=root
+export DB_PASSWORD=your_password
+```
+(Hoặc chỉnh trực tiếp `quarkus.datasource.*` trong `application.properties` của 4 service có DB: `identity-service`, `catalog-service`, `order-service`, `review-service`.)
+
+---
+
+### Khởi chạy giám sát Prometheus & Grafana
+
+```bash
+cd monitoring
+docker compose up -d
+```
+
+- **Prometheus:** http://localhost:9090 (Status → Targets sẽ hiển thị cả 7 microservices)
+- **Grafana:** http://localhost:3000 (`admin` / `admin123`, datasource Prometheus được provision tự động)
 
 ---
 
 ## 🔐 Tài khoản mẫu
+
+Mật khẩu được **băm bằng PBKDF2WithHmacSHA256 kèm salt ngẫu nhiên** khi seed vào `identity_db`:
 
 | Vai trò | Username | Password |
 |---|---|---|
 | Admin | `admin` | `123` |
 | Manager | `manager` | `123456` |
 | Customer | `customer` | `123456` |
-| Tương thích project Python cũ | `kg28` | `Jammu@123` |
+| Tương thích dữ liệu cũ | `kg28` | `Jammu@123` |
+
+---
+
+## 🔌 Bảng định tuyến API qua Gateway (`http://localhost:8080`)
+
+| Đường dẫn | Service đích | Ghi chú |
+|---|---|---|
+| `GET /api/gateway/health` | `api-gateway` | Kiểm tra tổng hợp 6 service phía sau |
+| `GET /api/gateway/routes` | `api-gateway` | Xem bảng định tuyến |
+| `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me` | `identity-service` | Cấp & xác thực JWT HS256 |
+| `GET /api/users`, `GET /api/users/{id}`, `GET /api/users/count` | `identity-service` | `GET /api/users` yêu cầu `ADMIN` |
+| `GET/POST /api/restaurants`, `GET /api/restaurants/{id}`, `GET /api/restaurants/{id}/menu` | `catalog-service` | `POST` yêu cầu `MANAGER`/`ADMIN` |
+| `GET/POST /api/menu`, `GET/DELETE /api/menu/{id}`, `PUT /api/menu/{id}/price` | `catalog-service` | Thay đổi menu phát sự kiện `MenuItemChanged` |
+| `GET/DELETE /api/cart`, `POST /api/cart/items`, `DELETE /api/cart/items/{id}` | `order-service` | Yêu cầu JWT; xác minh giá từ `catalog-service` |
+| `GET/POST /api/orders`, `PUT /api/orders/{id}/status` | `order-service` | Hỗ trợ header `Idempotency-Key`; phát `OrderPlaced` |
+| `GET /api/stats` | `order-service` | Tổng hợp thống kê từ Identity + Catalog + Order |
+| `GET/POST /api/reviews`, `GET /api/reviews/summary` | `review-service` | `POST` yêu cầu JWT |
+| `GET/POST /api/messages`, `PUT /api/messages/{id}/respond` | `review-service` | Quản trị yêu cầu `ADMIN` |
+| `GET /api/notifications` | `review-service` | Thông báo đơn hàng từ sự kiện `OrderPlaced` (`ADMIN`/`MANAGER`) |
+| `POST /api/chatbot/ask`, `GET /api/chatbot/health`, `POST /api/chatbot/refresh` | `chatbot-service` | `refresh` yêu cầu `ADMIN`/`MANAGER` |
+| `/internal/**` | *(bị chặn)* | Gateway trả `403 Forbidden` cho client bên ngoài |
+| `/**`, `/static/**` | `web-ui` | Giao diện HTML + tài nguyên tĩnh |
 
 ---
 
 ## 🤖 Cấu hình AI Chatbot RAG
 
-Chatbot dùng **2 thành phần**:
+`chatbot-service` hoạt động ngay cả khi **không có API key** (chế độ context-only fallback), và hỗ trợ lọc thông minh theo **khu vực** (`TLY`, `KANNUR`, `CALICUT`) và **khoảng giá** (ví dụ: `"có món gà dưới 200 ở KANNUR không?"`).
 
-1. **Retrieval** (luôn chạy, offline): Vector Store TF-IDF trong bộ nhớ — không cần
-   thư viện ML ngoài, không ghi vào database gốc.
-2. **Generation** (tùy chọn): gọi LLM API theo chuẩn OpenAI-compatible. Cần API key.
-
-### Điền LLM API Key
-
-Mở file mới `src/main/resources/chatbot.properties`:
-
-```properties
-# >>> ĐIỀN API KEY VÀO ĐÂY <<<
-chatbot.llm.api.key=sk-xxxxxxxxxxxxxxxx
-
-chatbot.llm.base.url=https://api.openai.com/v1
-chatbot.llm.model=gpt-4o-mini
-chatbot.rag.topk=4
-chatbot.rag.min.score=0.01
-chatbot.llm.timeout.seconds=30
-```
-
-Hoặc dùng biến môi trường (ưu tiên hơn file):
+Để bật sinh câu trả lời bằng LLM (OpenAI / OpenRouter / Ollama), đặt biến môi trường (không commit key vào git):
 
 ```bash
 export CHATBOT_LLM_API_KEY=sk-xxxxxxxxxxxxxxxx
@@ -152,94 +220,26 @@ export CHATBOT_LLM_BASE_URL=https://api.openai.com/v1
 export CHATBOT_LLM_MODEL=gpt-4o-mini
 ```
 
-### Nhà cung cấp LLM hỗ trợ (chuẩn OpenAI-compatible)
+Hoặc cấu hình trong `.env` khi chạy Docker Compose.
 
-| Provider | `base.url` | `model` ví dụ |
-|---|---|---|
-| OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini`, `gpt-3.5-turbo` |
-| OpenRouter | `https://openrouter.ai/api/v1` | `openai/gpt-4o-mini` |
-| Ollama (local) | `http://localhost:11434/v1` | `llama3.1:8b` |
-| Azure OpenAI | endpoint của bạn | deployment name |
-
-> **Bỏ trống `api.key`**: chatbot vẫn hoạt động — trả lời trực tiếp từ danh sách
-> sản phẩm được retrieve (không gọi LLM). Phù hợp để demo nhanh.
-
-### API Endpoints của Chatbot
-
-| Method | Path | Mô tả |
-|---|---|---|
-| `POST` | `/api/chatbot/ask` | Hỏi chatbot. Body: `{"question":"có món gà không"}` |
-| `POST` | `/api/chatbot/refresh` | Rebuild vector store từ DB (sau khi thêm/sửa menu) |
-| `GET` | `/api/chatbot/health` | Trạng thái: số món đã index, LLM enable, model... |
-
-Ví dụ:
-
+Ví dụ gọi nhanh:
 ```bash
 curl -X POST http://localhost:8080/api/chatbot/ask \
   -H "Content-Type: application/json" \
-  -d '{"question":"có món gà không"}'
-```
-
-Response:
-
-```json
-{
-  "answer": "Tôi tìm thấy một số món ăn phù hợp...",
-  "usedLlm": false,
-  "retrieved": 4,
-  "products": [
-    {"name":"Butter Chicken","restaurant":"Cabane Bambou","price":220.0,"link":"/restaurant/16"},
-    ...
-  ],
-  "error": null
-}
+  -d '{"question":"có món gà dưới 200 không"}'
 ```
 
 ---
 
-## 🛠️ Kiến trúc RAG
+## 🔒 Bảo mật & Độ tin cậy đã áp dụng
 
-```
-Câu hỏi user
-    │
-    ▼
-┌──────────────────┐    db.menu(0,null)     ┌──────────────────┐
-│  RagService       │◄──────────────────────│  MySQL (menu_items)│
-│  (ingestion)     │   đọc 1 lần khi start  └──────────────────┘
-└──────────────────┘
-    │ build TF-IDF vectors
-    ▼
-┌──────────────────┐
-│  VectorStore     │  in-memory, KHÔNG ghi DB
-│  (TF-IDF + cosine)│
-└──────────────────┘
-    │ retrieve top-K (4)
-    ▼
-Context (sản phẩm) + Câu hỏi  ──►  Prompt  ──►  LLM API  ──►  Câu trả lời
-                                                    │
-                                          (nếu chưa có key → fallback
-                                           trả context sản phẩm trực tiếp)
-```
-
-### Cách chatbot tích hợp vào giao diện
-Chỉ **một dòng** được thêm vào file gốc `Html.java` (gọi fully-qualified, không thêm import):
-
-```java
-return """...""".formatted(esc(title), admin, manager, auth, body)
-       + com.gofoody.chatbot.ChatbotWidget.widget();   // ← dòng duy nhất thêm vào
-```
-
-Toàn bộ logic chatbot nằm trong thư mục mới `com.gofoody.chatbot`, tách biệt hoàn toàn
-với code cũ — không sửa/xóa/refactor bất kỳ file, schema hay logic hiện có nào.
-
----
-
-## ⚠️ Lưu ý
-
-- Bản này **không dùng Hibernate ORM** để tránh lỗi ByteBuddy khi NetBeans chạy JDK 25.
-  Database tạo bằng JDBC thuần trong `Db.java`.
-- **Phần Retrieval dùng TF-IDF (keyword-based)** nên truy vấn theo *loại món* hoạt động
-  tốt (gà, cơm, pizza, cà phê...). Truy vấn theo *ý nghĩa giá* ("món rẻ nhất") cần có
-  giá trong văn bản embedding — nếu muốn, bổ sung trường giá vào `VectorStore.docText()`.
-- **Runtime cần MySQL** đang chạy (yêu cầu vốn có của dự án). Phần compile không cần DB.
-- AI Chatbot endpoint `/api/chatbot/*` không yêu cầu đăng nhập (giống các endpoint `/api/*` khác).
+- **Password hashing**: `PBKDF2WithHmacSHA256` + salt 16 byte ngẫu nhiên (không lưu mật khẩu thuần).
+- **JWT (HS256)** + cookie `HttpOnly`, `SameSite=Lax` (`gf_token`) thay cho cookie `uid` thô.
+- **Kiểm tra phân quyền ở server** tại cả `api-gateway` và từng microservice đích.
+- **Chặn endpoint nội bộ (`/internal/**`)** qua Gateway + bảo vệ bằng `X-Internal-Token`.
+- **Database per Service**: 4 schema độc lập (`identity_db`, `catalog_db`, `order_db`, `engagement_db`), không JOIN xuyên DB.
+- **Transactional Outbox + Idempotent Consumers** cho `MenuItemChanged` và `OrderPlaced`.
+- **Idempotency-Key** khi tạo đơn hàng (`POST /api/orders`).
+- **Timeout + Retry + Circuit Breaker** (`ResilientHttpClient`) cho giao tiếp đồng bộ giữa các service.
+- **Correlation ID (`X-Correlation-Id`)** tự động gắn và truyền xuyên suốt request/response.
+- **Fix đường dẫn ảnh tĩnh** có khoảng trắng hoặc ký tự `&` thông qua `Html.imgUrl(...)`.

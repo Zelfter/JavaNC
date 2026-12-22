@@ -1,0 +1,31 @@
+FROM maven:3.9-eclipse-temurin-17 AS build
+
+ARG SERVICE
+WORKDIR /app
+
+COPY pom.xml ./
+COPY common ./common
+COPY identity-service/pom.xml ./identity-service/
+COPY catalog-service/pom.xml ./catalog-service/
+COPY order-service/pom.xml ./order-service/
+COPY review-service/pom.xml ./review-service/
+COPY chatbot-service/pom.xml ./chatbot-service/
+COPY web-ui/pom.xml ./web-ui/
+COPY api-gateway/pom.xml ./api-gateway/
+
+COPY ${SERVICE} ./${SERVICE}
+
+RUN mvn -B -pl ${SERVICE} -am clean package -DskipTests
+
+FROM eclipse-temurin:17-jre
+
+ARG SERVICE
+WORKDIR /app
+
+COPY --from=build /app/${SERVICE}/target/quarkus-app/ ./
+
+ENV PORT=8080
+EXPOSE 8080
+
+CMD ["java", "-jar", "quarkus-run.jar"]
+

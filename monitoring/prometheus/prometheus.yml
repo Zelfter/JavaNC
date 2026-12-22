@@ -3,17 +3,62 @@ global:
   evaluation_interval: 5s
 
 scrape_configs:
-  # Monitor Prometheus
   - job_name: "prometheus"
     static_configs:
       - targets: ["localhost:9090"]
 
-  # Monitor Go Foody Quarkus
-  - job_name: "gofoody-backend"
+  - job_name: "api-gateway"
     metrics_path: "/q/metrics"
-    scrape_interval: 5s
     static_configs:
       - targets: ["host.docker.internal:8080"]
         labels:
+          service: "api-gateway"
           application: "gofoody"
-          environment: "development"
+
+  - job_name: "identity-service"
+    metrics_path: "/q/metrics"
+    static_configs:
+      - targets: ["host.docker.internal:8081"]
+        labels:
+          service: "identity-service"
+          application: "gofoody"
+
+  - job_name: "catalog-service"
+    metrics_path: "/q/metrics"
+    static_configs:
+      - targets: ["host.docker.internal:8082"]
+        labels:
+          service: "catalog-service"
+          application: "gofoody"
+
+  - job_name: "order-service"
+    metrics_path: "/q/metrics"
+    static_configs:
+      - targets: ["host.docker.internal:8083"]
+        labels:
+          service: "order-service"
+          application: "gofoody"
+
+  - job_name: "review-service"
+    metrics_path: "/q/metrics"
+    static_configs:
+      - targets: ["host.docker.internal:8084"]
+        labels:
+          service: "review-service"
+          application: "gofoody"
+
+  - job_name: "chatbot-service"
+    metrics_path: "/q/metrics"
+    static_configs:
+      - targets: ["host.docker.internal:8085"]
+        labels:
+          service: "chatbot-service"
+          application: "gofoody"
+
+  - job_name: "web-ui"
+    metrics_path: "/q/metrics"
+    static_configs:
+      - targets: ["host.docker.internal:8086"]
+        labels:
+          service: "web-ui"
+          application: "gofoody"
